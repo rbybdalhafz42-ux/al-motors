@@ -1,14 +1,12 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
 import { ENV } from './env';
 import { ApiError } from '../services/apiClient';
 
 let cachedApp = null;
 let cachedAuth = null;
 let cachedDb = null;
-let cachedStorage = null;
 
 export function isFirebaseConfigured() {
   const { apiKey, authDomain, projectId, appId } = ENV.FIREBASE;
@@ -41,11 +39,4 @@ export function getFirestoreDb() {
     cachedDb = getFirestore(getFirebaseApp());
   }
   return cachedDb;
-}
-
-export function getFirebaseStorage() {
-  if (!cachedStorage) {
-    cachedStorage = getStorage(getFirebaseApp());
-  }
-  return cachedStorage;
 }

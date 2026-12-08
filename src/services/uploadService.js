@@ -1,18 +1,5 @@
-import {
-  deleteObject,
-  getDownloadURL,
-  ref,
-  uploadBytesResumable,
-} from 'firebase/storage';
 import { ENV, isMockMode } from '../config/env';
-import { getFirebaseStorage } from '../config/firebase';
-import { ApiError, parseFirebaseError } from './apiClient';
-
-const MIME_TO_EXT = {
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/webp': 'webp',
-};
+import { ApiError } from './apiClient';
 
 /**
  * التحقق المسبق من ملفات الصور قبل الرفع (النوع، الحجم، والعدد).
@@ -60,18 +47,6 @@ export function validateImageFiles(files, existingCount = 0) {
   return fileList;
 }
 
-function buildStoragePath(file) {
-  const now = new Date();
-  const year = now.getUTCFullYear();
-  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
-  const ext = MIME_TO_EXT[file.type] || 'jpg';
-  const uniqueId =
-    typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  return `cars/${year}/${month}/${Date.now()}-${uniqueId}.${ext}`;
-}
-
 function fileToCompressedDataUrl(file, maxWidth = 1280, quality = 0.82) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -94,38 +69,80 @@ function fileToCompressedDataUrl(file, maxWidth = 1280, quality = 0.82) {
   });
 }
 
-function uploadSingleToFirebase(storage, file, onFileProgress) {
+function uploadSingleToCloudinary(file, cloudName, uploadPreset, onFileProgress) {
   return new Promise((resolve, reject) => {
-    const storagePath = buildStoragePath(file);
-    const storageRef = ref(storage, storagePath);
-    const task = uploadBytesResumable(storageRef, file, {
-      contentType: file.type,
-      cacheControl: 'public, max-age=31536000',
-    });
+    const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/image/upload`;
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('upload_preset', uploadPreset);
 
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0 && typeof onFileProgress === 'function') {
-          onFileProgress(snapshot.bytesTransferred / snapshot.totalBytes);
-        }
-      },
-      (err) => reject(parseFirebaseError(err, 'تعذر رفع الصورة إلى Firebase Storage.')),
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (err) {
-          reject(parseFirebaseError(err, 'تم رفع الصورة لكن تعذر الحصول على رابط التحميل.'));
-        }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', endpoint, true);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && typeof onFileProgress === 'function') {
+        onFileProgress(event.loaded / event.total);
       }
-    );
+    };
+
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300 && data?.secure_url) {
+        resolve(data.secure_url);
+        return;
+      }
+
+      const rawMsg = data?.error?.message || '';
+      if (/file size too large/i.test(rawMsg)) {
+        reject(
+          new ApiError(
+            `حجم الصورة يتجاوز الحد المسموح (${ENV.MAX_IMAGE_SIZE_MB} ميجابايت).`,
+            { status: xhr.status || 400, code: 'LIMIT_FILE_SIZE' }
+          )
+        );
+        return;
+      }
+      if (/invalid image file|unsupported/i.test(rawMsg)) {
+        reject(
+          new ApiError('صيغة الصورة غير مدعومة. الصيغ المسموحة: JPG، PNG، WEBP.', {
+            status: xhr.status || 400,
+            code: 'INVALID_FILE_TYPE',
+          })
+        );
+        return;
+      }
+
+      reject(
+        new ApiError('تعذر رفع الصورة إلى خدمة التخزين السحابي. يرجى المحاولة مرة أخرى.', {
+          status: xhr.status || 500,
+          code: 'CLOUDINARY_UPLOAD_ERROR',
+          details: data,
+        })
+      );
+    };
+
+    xhr.onerror = () => {
+      reject(
+        new ApiError('تعذر رفع الصورة إلى خدمة التخزين السحابي. يرجى التحقق من اتصالك بالإنترنت.', {
+          status: 0,
+          code: 'CLOUDINARY_NETWORK_ERROR',
+        })
+      );
+    };
+
+    xhr.send(formData);
   });
 }
 
 /**
- * رفع مجموعة صور مباشرة إلى Firebase Storage عبر Firebase Client SDK
- * مع تتبع نسبة التقدم الحقيقية (onProgress) والتراجع الآمن عند فشل أي ملف.
+ * رفع مجموعة صور مباشرة إلى Cloudinary (Unsigned Upload Preset)
+ * وإرجاع روابط secure_url لحفظها في Firestore، مع تتبع نسبة التقدم الحقيقية.
  */
 export async function uploadCarImages(files, { existingCount = 0, onProgress } = {}) {
   const validFiles = validateImageFiles(files, existingCount);
@@ -144,42 +161,25 @@ export async function uploadCarImages(files, { existingCount = 0, onProgress } =
     return uploadedUrls;
   }
 
-  const storage = getFirebaseStorage();
+  const cloudName = ENV.CLOUDINARY.cloudName || 'x7o6tcxr';
+  const uploadPreset = ENV.CLOUDINARY.uploadPreset || 'al_motors_cars';
   const uploadedUrls = [];
 
-  try {
-    for (let i = 0; i < validFiles.length; i++) {
-      const url = await uploadSingleToFirebase(storage, validFiles[i], (fileRatio) => {
+  for (let i = 0; i < validFiles.length; i++) {
+    const secureUrl = await uploadSingleToCloudinary(
+      validFiles[i],
+      cloudName,
+      uploadPreset,
+      (fileRatio) => {
         if (typeof onProgress === 'function') {
           const overall = Math.round(((i + fileRatio) / validFiles.length) * 100);
           onProgress(overall);
         }
-      });
-      uploadedUrls.push(url);
-    }
-    if (typeof onProgress === 'function') onProgress(100);
-    return uploadedUrls;
-  } catch (err) {
-    await deleteCarImages(uploadedUrls);
-    throw parseFirebaseError(err, 'تعذر رفع الصور إلى Firebase Storage.');
-  }
-}
-
-/**
- * حذف صور سيارة من Firebase Storage عند حذف السيارة أو استبدال صورها.
- */
-export async function deleteCarImages(urls = []) {
-  if (isMockMode() || !Array.isArray(urls) || urls.length === 0) return;
-
-  try {
-    const storage = getFirebaseStorage();
-    const firebaseUrls = urls.filter(
-      (u) => typeof u === 'string' && u.includes('firebasestorage.googleapis.com')
+      }
     );
-    await Promise.allSettled(
-      firebaseUrls.map((url) => deleteObject(ref(storage, url)))
-    );
-  } catch {
-    // تجاهل أخطاء التنظيف غير الحرجة
+    uploadedUrls.push(secureUrl);
   }
+
+  if (typeof onProgress === 'function') onProgress(100);
+  return uploadedUrls;
 }

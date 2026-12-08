@@ -35,13 +35,14 @@ const FIREBASE_ERROR_MAP = {
   'unavailable': 'خدمة قاعدة البيانات غير متاحة مؤقتاً. يرجى المحاولة مرة أخرى بعد قليل.',
   'deadline-exceeded': 'استغرق تحميل البيانات وقتاً أطول من المعتاد. يرجى المحاولة مجدداً.',
 
-  // Firebase Storage errors
-  'storage/unauthorized': 'غير مصرح برفع أو حذف الصور. يرجى تسجيل الدخول ومراجعة قواعد Firebase Storage.',
+  // Cloud storage errors
+  'storage/unauthorized': 'غير مصرح برفع الصور إلى خدمة التخزين السحابي.',
   'storage/canceled': 'تم إلغاء عملية رفع الصور.',
-  'storage/quota-exceeded': 'تم تجاوز مساحة التخزين المتاحة في Firebase Storage.',
+  'storage/quota-exceeded': 'تم تجاوز مساحة التخزين المتاحة في خدمة التخزين السحابي.',
   'storage/invalid-format': 'صيغة الصورة غير مدعومة. الصيغ المسموحة: JPG، PNG، WEBP.',
   'storage/object-not-found': 'الصورة المطلوبة غير موجودة في التخزين.',
   'storage/retry-limit-exceeded': 'انقطع الاتصال أثناء رفع الصور. يرجى التحقق من الإنترنت والمحاولة مجدداً.',
+  CLOUDINARY_UPLOAD_ERROR: 'تعذر رفع الصورة إلى خدمة التخزين السحابي. يرجى المحاولة مرة أخرى.',
 
   // Custom validation/upload codes
   LIMIT_FILE_SIZE: `حجم الصورة يتجاوز الحد المسموح (${ENV.MAX_IMAGE_SIZE_MB} ميجابايت). يرجى اختيار صورة أصغر.`,

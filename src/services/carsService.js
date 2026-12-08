@@ -11,7 +11,6 @@ import { isMockMode } from '../config/env';
 import { getFirestoreDb } from '../config/firebase';
 import { INITIAL_MOCK_CARS, INITIAL_SPECIAL_REQUESTS } from '../data/mockCars';
 import { ApiError, parseFirebaseError } from './apiClient';
-import { deleteCarImages } from './uploadService';
 
 const CARS_COLLECTION = 'cars';
 const REQUESTS_COLLECTION = 'special_requests';
@@ -340,7 +339,7 @@ export async function createCar(payload) {
 }
 
 /**
- * تعديل بيانات سيارة مباشرة في Firestore (updateDoc) مع تنظيف الصور المحذوفة من Storage.
+ * تعديل بيانات سيارة مباشرة في Firestore (updateDoc) بروابط الصور المرفوعة.
  */
 export async function updateCar(id, payload) {
   validateCarPayload(payload);
@@ -367,18 +366,11 @@ export async function updateCar(id, payload) {
       throw new ApiError('السيارة المراد تعديلها غير موجودة.', { status: 404, code: 'NOT_FOUND' });
     }
 
-    const existingImages = Array.isArray(existingSnap.data()?.images) ? existingSnap.data().images : [];
-    const removedImages = existingImages.filter((url) => !docData.images.includes(url));
-
     const updatedRecord = {
       ...docData,
       updatedAt: new Date().toISOString(),
     };
     await updateDoc(docRef, updatedRecord);
-
-    if (removedImages.length > 0) {
-      await deleteCarImages(removedImages);
-    }
 
     return normalizeCar({
       id,
@@ -425,7 +417,7 @@ export async function updateCarStatus(id, availability) {
 }
 
 /**
- * حذف سيارة من Firestore (deleteDoc) وتنظيف صورها من Firebase Storage.
+ * حذف سيارة من Firestore (deleteDoc).
  */
 export async function deleteCar(id) {
   if (isMockMode()) {
@@ -444,12 +436,7 @@ export async function deleteCar(id) {
       throw new ApiError('السيارة المراد حذفها غير موجودة.', { status: 404, code: 'NOT_FOUND' });
     }
 
-    const images = Array.isArray(existingSnap.data()?.images) ? existingSnap.data().images : [];
     await deleteDoc(docRef);
-
-    if (images.length > 0) {
-      await deleteCarImages(images);
-    }
     return { success: true };
   } catch (err) {
     throw parseFirebaseError(err, 'تعذر حذف السيارة.');

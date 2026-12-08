@@ -18,6 +18,12 @@ export const ENV = {
     appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
   },
 
+  // إعدادات Cloudinary لرفع الصور
+  CLOUDINARY: {
+    cloudName: import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || 'x7o6tcxr',
+    uploadPreset: import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || 'al_motors_cars',
+  },
+
   // قيود رفع الصور
   MAX_IMAGE_SIZE_MB: parseNumber(import.meta.env.VITE_MAX_IMAGE_SIZE_MB, 5),
   MAX_IMAGES_PER_CAR: parseNumber(import.meta.env.VITE_MAX_IMAGES_PER_CAR, 10),
