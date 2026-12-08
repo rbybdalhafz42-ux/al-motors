@@ -1,9 +1,21 @@
+import {
+  deleteObject,
+  getDownloadURL,
+  ref,
+  uploadBytesResumable,
+} from 'firebase/storage';
 import { ENV, isMockMode } from '../config/env';
-import { ApiError, uploadMultipart } from './apiClient';
+import { getFirebaseStorage } from '../config/firebase';
+import { ApiError, parseFirebaseError } from './apiClient';
+
+const MIME_TO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+};
 
 /**
- * التحقق المسبق من ملفات الصور قبل الرفع لمطابقة قيود الباك إند (Multer / Firebase / VPS).
- * يعيد مصفوفة بالملفات السليمة أو يرمي ApiError واضح بالعربية.
+ * التحقق المسبق من ملفات الصور قبل الرفع (النوع، الحجم، والعدد).
  */
 export function validateImageFiles(files, existingCount = 0) {
   const fileList = Array.from(files || []);
@@ -48,9 +60,18 @@ export function validateImageFiles(files, existingCount = 0) {
   return fileList;
 }
 
-/**
- * ضغط/تحويل الصورة محلياً في وضع التجربة (Mock Mode) حتى تبقى في localStorage بسلاسة.
- */
+function buildStoragePath(file) {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const ext = MIME_TO_EXT[file.type] || 'jpg';
+  const uniqueId =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `cars/${year}/${month}/${Date.now()}-${uniqueId}.${ext}`;
+}
+
 function fileToCompressedDataUrl(file, maxWidth = 1280, quality = 0.82) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -73,9 +94,38 @@ function fileToCompressedDataUrl(file, maxWidth = 1280, quality = 0.82) {
   });
 }
 
+function uploadSingleToFirebase(storage, file, onFileProgress) {
+  return new Promise((resolve, reject) => {
+    const storagePath = buildStoragePath(file);
+    const storageRef = ref(storage, storagePath);
+    const task = uploadBytesResumable(storageRef, file, {
+      contentType: file.type,
+      cacheControl: 'public, max-age=31536000',
+    });
+
+    task.on(
+      'state_changed',
+      (snapshot) => {
+        if (snapshot.totalBytes > 0 && typeof onFileProgress === 'function') {
+          onFileProgress(snapshot.bytesTransferred / snapshot.totalBytes);
+        }
+      },
+      (err) => reject(parseFirebaseError(err, 'تعذر رفع الصورة إلى Firebase Storage.')),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        } catch (err) {
+          reject(parseFirebaseError(err, 'تم رفع الصورة لكن تعذر الحصول على رابط التحميل.'));
+        }
+      }
+    );
+  });
+}
+
 /**
- * رفع مجموعة صور لسيارة وإرجاع روابطها النهائية من السيرفر (Firebase Storage / VPS).
- * يدعم شريط تقدم حقيقي via onProgress(percent).
+ * رفع مجموعة صور مباشرة إلى Firebase Storage عبر Firebase Client SDK
+ * مع تتبع نسبة التقدم الحقيقية (onProgress) والتراجع الآمن عند فشل أي ملف.
  */
 export async function uploadCarImages(files, { existingCount = 0, onProgress } = {}) {
   const validFiles = validateImageFiles(files, existingCount);
@@ -89,36 +139,47 @@ export async function uploadCarImages(files, { existingCount = 0, onProgress } =
         const progress = Math.round(((i + 1) / validFiles.length) * 100);
         onProgress(progress);
       }
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise((r) => setTimeout(r, 150));
     }
     return uploadedUrls;
   }
 
-  // إرسال عبر multipart/form-data متوافق مع Express Multer (حقل "images")
-  const formData = new FormData();
-  validFiles.forEach((file) => {
-    formData.append('images', file);
-  });
+  const storage = getFirebaseStorage();
+  const uploadedUrls = [];
 
-  const response = await uploadMultipart('/upload/cars', formData, {
-    onProgress,
-    auth: true,
-  });
-
-  // توحيد شكل الاستجابة سواء كانت { urls: [...] } أو { data: { images: [...] } } أو { files: [{ url }] }
-  const urls =
-    response?.urls ||
-    response?.images ||
-    response?.data?.urls ||
-    response?.data?.images ||
-    (Array.isArray(response?.files) ? response.files.map((f) => f.url || f.path) : null);
-
-  if (!Array.isArray(urls) || urls.length === 0) {
-    throw new ApiError('تم رفع الملفات لكن استجابة الخادم لم تحتوِ على روابط الصور.', {
-      status: 500,
-      code: 'INVALID_UPLOAD_RESPONSE',
-    });
+  try {
+    for (let i = 0; i < validFiles.length; i++) {
+      const url = await uploadSingleToFirebase(storage, validFiles[i], (fileRatio) => {
+        if (typeof onProgress === 'function') {
+          const overall = Math.round(((i + fileRatio) / validFiles.length) * 100);
+          onProgress(overall);
+        }
+      });
+      uploadedUrls.push(url);
+    }
+    if (typeof onProgress === 'function') onProgress(100);
+    return uploadedUrls;
+  } catch (err) {
+    await deleteCarImages(uploadedUrls);
+    throw parseFirebaseError(err, 'تعذر رفع الصور إلى Firebase Storage.');
   }
+}
 
-  return urls;
+/**
+ * حذف صور سيارة من Firebase Storage عند حذف السيارة أو استبدال صورها.
+ */
+export async function deleteCarImages(urls = []) {
+  if (isMockMode() || !Array.isArray(urls) || urls.length === 0) return;
+
+  try {
+    const storage = getFirebaseStorage();
+    const firebaseUrls = urls.filter(
+      (u) => typeof u === 'string' && u.includes('firebasestorage.googleapis.com')
+    );
+    await Promise.allSettled(
+      firebaseUrls.map((url) => deleteObject(ref(storage, url)))
+    );
+  } catch {
+    // تجاهل أخطاء التنظيف غير الحرجة
+  }
 }

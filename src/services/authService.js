@@ -1,7 +1,14 @@
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+} from 'firebase/auth';
 import { isMockMode } from '../config/env';
-import { ApiError, getStoredToken, request, setStoredToken } from './apiClient';
+import { getFirebaseAuth, isFirebaseConfigured } from '../config/firebase';
+import { ApiError, parseFirebaseError } from './apiClient';
 
 const ADMIN_USER_KEY = 'alrashid_admin_user';
+const MOCK_TOKEN_KEY = 'alrashid_admin_token';
 
 const DEMO_ADMIN = {
   id: 'admin-1',
@@ -18,11 +25,32 @@ function saveAdminProfile(user) {
       localStorage.removeItem(ADMIN_USER_KEY);
     }
   } catch {
-    // ignore
+    // ignore storage errors
   }
 }
 
+function mapFirebaseUser(fbUser) {
+  if (!fbUser) return null;
+  return {
+    id: fbUser.uid,
+    name: fbUser.displayName || 'يوسف سمير الأشرم',
+    email: fbUser.email || '',
+    role: 'صاحب المعرض',
+  };
+}
+
 export function getCurrentAdmin() {
+  if (!isMockMode() && isFirebaseConfigured()) {
+    try {
+      const auth = getFirebaseAuth();
+      if (auth.currentUser) {
+        return mapFirebaseUser(auth.currentUser);
+      }
+    } catch {
+      // ignore if firebase isn't initialized yet
+    }
+  }
+
   try {
     const raw = localStorage.getItem(ADMIN_USER_KEY);
     return raw ? JSON.parse(raw) : null;
@@ -32,15 +60,27 @@ export function getCurrentAdmin() {
 }
 
 export function isAuthenticated() {
-  return Boolean(getStoredToken() && getCurrentAdmin());
+  if (isMockMode()) {
+    try {
+      return Boolean(localStorage.getItem(MOCK_TOKEN_KEY) && getCurrentAdmin());
+    } catch {
+      return false;
+    }
+  }
+
+  if (!isFirebaseConfigured()) return false;
+
+  try {
+    const auth = getFirebaseAuth();
+    return Boolean(auth.currentUser || getCurrentAdmin());
+  } catch {
+    return false;
+  }
 }
 
 /**
- * تسجيل دخول المسؤول.
- * متوافق مع:
- * - Mock mode للتجربة الفورية
- * - Firebase + Express (/auth/login -> { token, user })
- * - VPS REST API (/auth/login -> { accessToken, admin })
+ * تسجيل دخول المسؤول عبر Firebase Authentication مباشرة (signInWithEmailAndPassword)
+ * أو وضع التجربة المحلي (Mock Mode).
  */
 export async function login({ email, password }) {
   const cleanEmail = String(email || '').trim().toLowerCase();
@@ -54,65 +94,85 @@ export async function login({ email, password }) {
   }
 
   if (isMockMode()) {
-    await new Promise((r) => setTimeout(r, 550));
+    await new Promise((r) => setTimeout(r, 400));
     if (cleanEmail === 'admin@alashram-cars.com' && cleanPassword === 'Admin@2026') {
-      const mockToken = 'mock-jwt-alrashid-' + Date.now();
-      setStoredToken(mockToken);
+      const mockToken = 'mock-session-' + Date.now();
+      localStorage.setItem(MOCK_TOKEN_KEY, mockToken);
       saveAdminProfile(DEMO_ADMIN);
       return { token: mockToken, user: DEMO_ADMIN };
     }
-    throw new ApiError('بيانات الدخول غير صحيحة. تأكد من البريد الإلكتروني وكلمة المرور.', {
+    throw new ApiError('البريد الإلكتروني أو كلمة المرور غير صحيحة.', {
       status: 401,
       code: 'AUTH_INVALID_CREDENTIALS',
     });
   }
 
-  const res = await request('/auth/login', {
-    method: 'POST',
-    body: { email: cleanEmail, password: cleanPassword },
-  });
-
-  const token = res?.token || res?.accessToken || res?.data?.token;
-  const user = res?.user || res?.admin || res?.data?.user || { email: cleanEmail, name: 'المسؤول' };
-
-  if (!token) {
-    throw new ApiError('لم يُعد الخادم رمز التحقق المطلوب للدخول.', { status: 500, code: 'INVALID_AUTH_RESPONSE' });
+  try {
+    const auth = getFirebaseAuth();
+    const credential = await signInWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+    const user = mapFirebaseUser(credential.user);
+    const token = await credential.user.getIdToken();
+    saveAdminProfile(user);
+    return { token, user };
+  } catch (err) {
+    throw parseFirebaseError(err, 'البريد الإلكتروني أو كلمة المرور غير صحيحة.');
   }
-
-  setStoredToken(token);
-  saveAdminProfile(user);
-  return { token, user };
 }
 
 export async function logout() {
-  if (!isMockMode()) {
-    try {
-      await request('/auth/logout', { method: 'POST', auth: true });
-    } catch {
-      // تنظيف الجلسة محلياً حتى لو انتهت الجلسة في السيرفر
-    }
-  }
-  setStoredToken(null);
-  saveAdminProfile(null);
-}
-
-export async function verifySession() {
-  if (!getStoredToken()) return null;
-
   if (isMockMode()) {
-    return getCurrentAdmin();
+    try {
+      localStorage.removeItem(MOCK_TOKEN_KEY);
+    } catch {
+      // ignore
+    }
+    saveAdminProfile(null);
+    return;
   }
 
   try {
-    const res = await request('/auth/me', { method: 'GET', auth: true });
-    const user = res?.user || res?.data || res;
+    if (isFirebaseConfigured()) {
+      const auth = getFirebaseAuth();
+      await signOut(auth);
+    }
+  } catch {
+    // تنظيف الجلسة محلياً
+  } finally {
+    saveAdminProfile(null);
+  }
+}
+
+/**
+ * التحقق من الجلسة الحالية عند إعادة تحميل الصفحة وانتظار استعادة حالة Firebase Auth.
+ */
+export async function verifySession() {
+  if (isMockMode()) {
+    return isAuthenticated() ? getCurrentAdmin() : null;
+  }
+
+  if (!isFirebaseConfigured()) {
+    saveAdminProfile(null);
+    return null;
+  }
+
+  const auth = getFirebaseAuth();
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+  } else {
+    await new Promise((resolve) => {
+      const unsubscribe = onAuthStateChanged(auth, () => {
+        unsubscribe();
+        resolve();
+      });
+    });
+  }
+
+  if (auth.currentUser) {
+    const user = mapFirebaseUser(auth.currentUser);
     saveAdminProfile(user);
     return user;
-  } catch (err) {
-    if (err.status === 401 || err.status === 403) {
-      setStoredToken(null);
-      saveAdminProfile(null);
-    }
-    throw err;
   }
+
+  saveAdminProfile(null);
+  return null;
 }

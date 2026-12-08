@@ -6,11 +6,19 @@ const parseNumber = (val, fallback) => {
 const rawAllowedTypes = import.meta.env.VITE_ALLOWED_IMAGE_TYPES || 'image/jpeg,image/png,image/webp';
 
 export const ENV = {
-  DATA_PROVIDER: import.meta.env.VITE_DATA_PROVIDER || 'mock', // 'mock' | 'firebase-express' | 'vps'
-  API_BASE_URL: (import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api/v1').replace(/\/+$/, ''),
-  API_TIMEOUT_MS: parseNumber(import.meta.env.VITE_API_TIMEOUT_MS, 15000),
+  DATA_PROVIDER: import.meta.env.VITE_DATA_PROVIDER || 'firebase', // 'firebase' | 'mock'
 
-  // قيود الرفع المتوافقة مع Express Multer / Firebase Storage / VPS
+  // إعدادات Firebase Web SDK
+  FIREBASE: {
+    apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
+    authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
+    projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
+    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
+    messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
+    appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
+  },
+
+  // قيود رفع الصور
   MAX_IMAGE_SIZE_MB: parseNumber(import.meta.env.VITE_MAX_IMAGE_SIZE_MB, 5),
   MAX_IMAGES_PER_CAR: parseNumber(import.meta.env.VITE_MAX_IMAGES_PER_CAR, 10),
   ALLOWED_IMAGE_TYPES: rawAllowedTypes
@@ -31,3 +39,4 @@ export const ENV = {
 };
 
 export const isMockMode = () => ENV.DATA_PROVIDER === 'mock';
+export const isFirebaseMode = () => ENV.DATA_PROVIDER === 'firebase';

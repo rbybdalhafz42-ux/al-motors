@@ -1,12 +1,33 @@
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  updateDoc,
+} from 'firebase/firestore';
 import { isMockMode } from '../config/env';
+import { getFirestoreDb } from '../config/firebase';
 import { INITIAL_MOCK_CARS, INITIAL_SPECIAL_REQUESTS } from '../data/mockCars';
-import { ApiError, request } from './apiClient';
+import { ApiError, parseFirebaseError } from './apiClient';
+import { deleteCarImages } from './uploadService';
 
+const CARS_COLLECTION = 'cars';
+const REQUESTS_COLLECTION = 'special_requests';
 const MOCK_CARS_STORAGE_KEY = 'alrashid_cars_inventory_v1';
 const MOCK_REQUESTS_STORAGE_KEY = 'alrashid_special_requests_v1';
 
+function toIsoDate(value) {
+  if (!value) return new Date().toISOString();
+  if (typeof value?.toDate === 'function') {
+    return value.toDate().toISOString();
+  }
+  return String(value);
+}
+
 /**
- * تطبيع شكل بيانات السيارة بغض النظر عن مصدر الباك إند (Firebase / Express / VPS Mongo / SQL).
+ * تطبيع بيانات السيارة من Firestore أو من بيانات التجربة المحلية.
  */
 export function normalizeCar(raw) {
   if (!raw) return null;
@@ -47,7 +68,21 @@ export function normalizeCar(raw) {
     images: images.length > 0 ? images : ['/images/hero-showroom.jpg'],
     description: raw.description || '',
     features: Array.isArray(raw.features) ? raw.features : [],
-    createdAt: raw.createdAt || new Date().toISOString(),
+    createdAt: toIsoDate(raw.createdAt),
+  };
+}
+
+function normalizeRequest(raw) {
+  if (!raw) return null;
+  return {
+    id: raw.id || String(Date.now()),
+    customerName: raw.customerName || '',
+    phone: raw.phone || '',
+    requestedCar: raw.requestedCar || '',
+    budget: raw.budget || '',
+    notes: raw.notes || '',
+    status: raw.status || 'جديد',
+    createdAt: toIsoDate(raw.createdAt),
   };
 }
 
@@ -97,11 +132,8 @@ function saveMockRequests(items) {
   }
 }
 
-const delay = (ms = 280) => new Promise((r) => setTimeout(r, ms));
+const delay = (ms = 220) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * التحقق من حقول السيارة المطلوبة قبل إرسالها للباك إند.
- */
 function validateCarPayload(payload) {
   const fieldErrors = {};
   if (!String(payload.name || '').trim()) fieldErrors.name = 'اسم السيارة مطلوب.';
@@ -129,89 +161,123 @@ function validateCarPayload(payload) {
   }
 }
 
-/**
- * جلب قائمة السيارات مع دعم الفلترة والبحث.
- */
-export async function getCars(filters = {}) {
-  if (isMockMode()) {
-    await delay(260);
-    let cars = loadMockCars().map(normalizeCar);
+function prepareCarDocData(payload) {
+  const colors = Array.isArray(payload.availableColors)
+    ? Array.from(new Set(payload.availableColors.map((c) => String(c).trim()).filter(Boolean)))
+    : [];
 
-    const {
-      search = '',
-      status = 'all',
-      brand = 'all',
-      transmission = 'all',
-      year = 'all',
-      priceRange = 'all',
-      sort = 'newest',
-    } = filters;
+  return {
+    name: String(payload.name || '').trim(),
+    brand: String(payload.brand || '').trim(),
+    model: String(payload.model || '').trim(),
+    year: Number(payload.year),
+    price: Number(payload.price),
+    mileage: Number(payload.mileage ?? 0),
+    engineCapacity: String(payload.engineCapacity || '').trim() || 'غير محدد',
+    transmission: payload.transmission || 'أوتوماتيك',
+    fuelType: payload.fuelType || 'بنزين',
+    availableColors: colors,
+    color: colors.length > 0 ? colors.join('، ') : String(payload.color || '').trim() || 'غير محدد',
+    condition: payload.condition || 'مستعمل',
+    availability: payload.availability || 'available',
+    description: String(payload.description || '').trim(),
+    features: Array.isArray(payload.features) ? payload.features : [],
+    images: Array.isArray(payload.images) ? payload.images.filter(Boolean) : [],
+  };
+}
 
-    if (search.trim()) {
-      const q = search.trim().toLowerCase();
-      cars = cars.filter(
-        (c) =>
-          c.name.toLowerCase().includes(q) ||
-          c.brand.toLowerCase().includes(q) ||
-          c.model.toLowerCase().includes(q) ||
-          String(c.year).includes(q)
-      );
-    }
+function applyCarFilters(carsList, filters = {}) {
+  let cars = [...carsList];
+  const {
+    search = '',
+    status = 'all',
+    brand = 'all',
+    transmission = 'all',
+    year = 'all',
+    priceRange = 'all',
+    sort = 'newest',
+  } = filters;
 
-    if (status && status !== 'all') {
-      if (status === 'جديد' || status === 'مستعمل') {
-        cars = cars.filter((c) => c.condition === status);
-      } else if (status === 'محجوز') {
-        cars = cars.filter((c) => c.availability === 'reserved');
-      } else if (status === 'مباع') {
-        cars = cars.filter((c) => c.availability === 'sold');
-      } else {
-        cars = cars.filter((c) => c.availability === status || c.condition === status);
-      }
-    }
-
-    if (brand && brand !== 'all') {
-      cars = cars.filter((c) => c.brand === brand);
-    }
-
-    if (transmission && transmission !== 'all') {
-      cars = cars.filter((c) => c.transmission === transmission);
-    }
-
-    if (year && year !== 'all') {
-      cars = cars.filter((c) => String(c.year) === String(year));
-    }
-
-    if (priceRange && priceRange !== 'all') {
-      cars = cars.filter((c) => {
-        if (priceRange === 'under_2m') return c.price < 2000000;
-        if (priceRange === '2m_to_4m') return c.price >= 2000000 && c.price <= 4000000;
-        if (priceRange === 'over_4m') return c.price > 4000000;
-        return true;
-      });
-    }
-
-    cars.sort((a, b) => {
-      if (sort === 'price_asc') return a.price - b.price;
-      if (sort === 'price_desc') return b.price - a.price;
-      if (sort === 'year_desc') return b.year - a.year;
-      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-    });
-
-    return cars;
+  if (search.trim()) {
+    const q = search.trim().toLowerCase();
+    cars = cars.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.brand.toLowerCase().includes(q) ||
+        c.model.toLowerCase().includes(q) ||
+        String(c.year).includes(q)
+    );
   }
 
-  const res = await request('/cars', { params: filters });
-  const list = Array.isArray(res) ? res : res?.cars || res?.data || [];
-  return list.map(normalizeCar);
+  if (status && status !== 'all') {
+    if (status === 'جديد' || status === 'مستعمل') {
+      cars = cars.filter((c) => c.condition === status);
+    } else if (status === 'محجوز') {
+      cars = cars.filter((c) => c.availability === 'reserved');
+    } else if (status === 'مباع') {
+      cars = cars.filter((c) => c.availability === 'sold');
+    } else {
+      cars = cars.filter((c) => c.availability === status || c.condition === status);
+    }
+  }
+
+  if (brand && brand !== 'all') {
+    cars = cars.filter((c) => c.brand === brand);
+  }
+
+  if (transmission && transmission !== 'all') {
+    cars = cars.filter((c) => c.transmission === transmission);
+  }
+
+  if (year && year !== 'all') {
+    cars = cars.filter((c) => String(c.year) === String(year));
+  }
+
+  if (priceRange && priceRange !== 'all') {
+    cars = cars.filter((c) => {
+      if (priceRange === 'under_2m') return c.price < 2000000;
+      if (priceRange === '2m_to_4m') return c.price >= 2000000 && c.price <= 4000000;
+      if (priceRange === 'over_4m') return c.price > 4000000;
+      return true;
+    });
+  }
+
+  cars.sort((a, b) => {
+    if (sort === 'price_asc') return a.price - b.price;
+    if (sort === 'price_desc') return b.price - a.price;
+    if (sort === 'year_desc') return b.year - a.year;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+
+  return cars;
 }
 
 /**
- * جلب تفاصيل سيارة واحدة بالمعرّف.
+ * جلب قائمة السيارات مباشرة من Firestore (getDocs) مع الفلترة والبحث.
+ */
+export async function getCars(filters = {}) {
+  if (isMockMode()) {
+    await delay(200);
+    const cars = loadMockCars().map(normalizeCar);
+    return applyCarFilters(cars, filters);
+  }
+
+  try {
+    const db = getFirestoreDb();
+    const snapshot = await getDocs(collection(db, CARS_COLLECTION));
+    const cars = snapshot.docs.map((docSnap) => normalizeCar({ id: docSnap.id, ...docSnap.data() }));
+    return applyCarFilters(cars, filters);
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحميل قائمة السيارات من قاعدة البيانات.');
+  }
+}
+
+/**
+ * جلب تفاصيل سيارة واحدة بالمعرّف من Firestore (getDoc).
  */
 export async function getCarById(id) {
   if (isMockMode()) {
-    await delay(200);
+    await delay(180);
     const cars = loadMockCars().map(normalizeCar);
     const found = cars.find((c) => String(c.id) === String(id));
     if (!found) {
@@ -223,70 +289,113 @@ export async function getCarById(id) {
     return found;
   }
 
-  const res = await request(`/cars/${id}`);
-  return normalizeCar(res?.car || res?.data || res);
+  try {
+    const db = getFirestoreDb();
+    const docRef = doc(db, CARS_COLLECTION, String(id));
+    const docSnap = await getDoc(docRef);
+    if (!docSnap.exists()) {
+      throw new ApiError('السيارة المطلوبة غير موجودة أو تم حذفها من المعرض.', {
+        status: 404,
+        code: 'NOT_FOUND',
+      });
+    }
+    return normalizeCar({ id: docSnap.id, ...docSnap.data() });
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحميل تفاصيل السيارة.');
+  }
 }
 
 /**
- * إضافة سيارة جديدة (محمي للأدمن).
+ * إضافة سيارة جديدة مباشرة إلى Firestore (addDoc).
  */
 export async function createCar(payload) {
   validateCarPayload(payload);
+  const docData = prepareCarDocData(payload);
 
   if (isMockMode()) {
-    await delay(300);
+    await delay(250);
     const cars = loadMockCars();
     const newCar = normalizeCar({
-      ...payload,
+      ...docData,
       id: `car-${Date.now()}`,
       createdAt: new Date().toISOString(),
     });
-    const updated = [newCar, ...cars];
-    saveMockCars(updated);
+    saveMockCars([newCar, ...cars]);
     return newCar;
   }
 
-  const res = await request('/cars', {
-    method: 'POST',
-    body: payload,
-    auth: true,
-  });
-  return normalizeCar(res?.car || res?.data || res);
+  try {
+    const db = getFirestoreDb();
+    const now = new Date().toISOString();
+    const record = {
+      ...docData,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ref = await addDoc(collection(db, CARS_COLLECTION), record);
+    return normalizeCar({ id: ref.id, ...record });
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر حفظ بيانات السيارة في قاعدة البيانات.');
+  }
 }
 
 /**
- * تعديل بيانات سيارة (محمي للأدمن).
+ * تعديل بيانات سيارة مباشرة في Firestore (updateDoc) مع تنظيف الصور المحذوفة من Storage.
  */
 export async function updateCar(id, payload) {
   validateCarPayload(payload);
+  const docData = prepareCarDocData(payload);
 
   if (isMockMode()) {
-    await delay(280);
+    await delay(250);
     const cars = loadMockCars();
     const idx = cars.findIndex((c) => String(c.id) === String(id));
     if (idx === -1) {
       throw new ApiError('السيارة المراد تعديلها غير موجودة.', { status: 404, code: 'NOT_FOUND' });
     }
-    const updatedCar = normalizeCar({ ...cars[idx], ...payload, id });
+    const updatedCar = normalizeCar({ ...cars[idx], ...docData, id });
     cars[idx] = updatedCar;
     saveMockCars(cars);
     return updatedCar;
   }
 
-  const res = await request(`/cars/${id}`, {
-    method: 'PUT',
-    body: payload,
-    auth: true,
-  });
-  return normalizeCar(res?.car || res?.data || res);
+  try {
+    const db = getFirestoreDb();
+    const docRef = doc(db, CARS_COLLECTION, String(id));
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      throw new ApiError('السيارة المراد تعديلها غير موجودة.', { status: 404, code: 'NOT_FOUND' });
+    }
+
+    const existingImages = Array.isArray(existingSnap.data()?.images) ? existingSnap.data().images : [];
+    const removedImages = existingImages.filter((url) => !docData.images.includes(url));
+
+    const updatedRecord = {
+      ...docData,
+      updatedAt: new Date().toISOString(),
+    };
+    await updateDoc(docRef, updatedRecord);
+
+    if (removedImages.length > 0) {
+      await deleteCarImages(removedImages);
+    }
+
+    return normalizeCar({
+      id,
+      ...existingSnap.data(),
+      ...updatedRecord,
+    });
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحديث بيانات السيارة.');
+  }
 }
 
 /**
- * تغيير حالة التوفر السريع (متاحة / محجوزة / تم البيع).
+ * تغيير حالة التوفر السريع مباشرة في Firestore (updateDoc).
  */
 export async function updateCarStatus(id, availability) {
   if (isMockMode()) {
-    await delay(180);
+    await delay(160);
     const cars = loadMockCars();
     const idx = cars.findIndex((c) => String(c.id) === String(id));
     if (idx === -1) {
@@ -297,31 +406,58 @@ export async function updateCarStatus(id, availability) {
     return normalizeCar(cars[idx]);
   }
 
-  const res = await request(`/cars/${id}/status`, {
-    method: 'PATCH',
-    body: { availability },
-    auth: true,
-  });
-  return normalizeCar(res?.car || res?.data || res);
+  try {
+    const db = getFirestoreDb();
+    const docRef = doc(db, CARS_COLLECTION, String(id));
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      throw new ApiError('السيارة غير موجودة.', { status: 404, code: 'NOT_FOUND' });
+    }
+
+    await updateDoc(docRef, {
+      availability,
+      updatedAt: new Date().toISOString(),
+    });
+    return normalizeCar({ id, ...existingSnap.data(), availability });
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحديث حالة السيارة.');
+  }
 }
 
 /**
- * حذف سيارة (محمي للأدمن).
+ * حذف سيارة من Firestore (deleteDoc) وتنظيف صورها من Firebase Storage.
  */
 export async function deleteCar(id) {
   if (isMockMode()) {
-    await delay(220);
+    await delay(180);
     const cars = loadMockCars();
     const filtered = cars.filter((c) => String(c.id) !== String(id));
     saveMockCars(filtered);
     return { success: true };
   }
 
-  return request(`/cars/${id}`, { method: 'DELETE', auth: true });
+  try {
+    const db = getFirestoreDb();
+    const docRef = doc(db, CARS_COLLECTION, String(id));
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      throw new ApiError('السيارة المراد حذفها غير موجودة.', { status: 404, code: 'NOT_FOUND' });
+    }
+
+    const images = Array.isArray(existingSnap.data()?.images) ? existingSnap.data().images : [];
+    await deleteDoc(docRef);
+
+    if (images.length > 0) {
+      await deleteCarImages(images);
+    }
+    return { success: true };
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر حذف السيارة.');
+  }
 }
 
 /**
- * إحصائيات سريعة للوحة تحكم الأدمن.
+ * إحصائيات سريعة للوحة تحكم الأدمن عبر Firestore (getDocs).
  */
 export async function getShowroomStats() {
   if (isMockMode()) {
@@ -334,12 +470,23 @@ export async function getShowroomStats() {
     };
   }
 
-  const res = await request('/cars/stats', { auth: true });
-  return res?.stats || res?.data || res;
+  try {
+    const db = getFirestoreDb();
+    const snapshot = await getDocs(collection(db, CARS_COLLECTION));
+    const cars = snapshot.docs.map((d) => normalizeCar({ id: d.id, ...d.data() }));
+    return {
+      total: cars.length,
+      available: cars.filter((c) => c.availability === 'available').length,
+      reserved: cars.filter((c) => c.availability === 'reserved').length,
+      sold: cars.filter((c) => c.availability === 'sold').length,
+    };
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحميل إحصائيات المعرض.');
+  }
 }
 
 /**
- * إرسال طلب سيارة خاصة من العميل.
+ * إرسال طلب سيارة خاصة من العميل مباشرة إلى Firestore (addDoc).
  */
 export async function submitSpecialRequest(payload) {
   const fieldErrors = {};
@@ -365,45 +512,55 @@ export async function submitSpecialRequest(payload) {
     });
   }
 
+  const record = {
+    customerName: payload.customerName.trim(),
+    phone: payload.phone.trim(),
+    requestedCar: payload.requestedCar.trim(),
+    budget: payload.budget.trim(),
+    notes: (payload.notes || '').trim(),
+    status: 'جديد',
+    createdAt: new Date().toISOString(),
+  };
+
   if (isMockMode()) {
-    await delay(350);
+    await delay(300);
     const list = loadMockRequests();
-    const item = {
-      id: `req-${Date.now()}`,
-      customerName: payload.customerName.trim(),
-      phone: payload.phone.trim(),
-      requestedCar: payload.requestedCar.trim(),
-      budget: payload.budget.trim(),
-      notes: (payload.notes || '').trim(),
-      status: 'جديد',
-      createdAt: new Date().toISOString(),
-    };
+    const item = { id: `req-${Date.now()}`, ...record };
     saveMockRequests([item, ...list]);
     return item;
   }
 
-  const res = await request('/special-requests', {
-    method: 'POST',
-    body: payload,
-  });
-  return res?.request || res?.data || res;
+  try {
+    const db = getFirestoreDb();
+    const ref = await addDoc(collection(db, REQUESTS_COLLECTION), record);
+    return normalizeRequest({ id: ref.id, ...record });
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر إرسال الطلب إلى قاعدة البيانات.');
+  }
 }
 
 /**
- * جلب طلبات السيارات الخاصة (للأدمن).
+ * جلب طلبات السيارات الخاصة من Firestore (getDocs).
  */
 export async function getSpecialRequests() {
   if (isMockMode()) {
-    await delay(200);
+    await delay(180);
     return loadMockRequests();
   }
 
-  const res = await request('/special-requests', { auth: true });
-  return Array.isArray(res) ? res : res?.requests || res?.data || [];
+  try {
+    const db = getFirestoreDb();
+    const snapshot = await getDocs(collection(db, REQUESTS_COLLECTION));
+    const list = snapshot.docs.map((d) => normalizeRequest({ id: d.id, ...d.data() }));
+    list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return list;
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحميل طلبات السيارات الخاصة.');
+  }
 }
 
 /**
- * تحديث حالة طلب سيارة خاصة.
+ * تحديث حالة طلب سيارة خاصة في Firestore (updateDoc).
  */
 export async function updateSpecialRequestStatus(id, status) {
   if (isMockMode()) {
@@ -414,10 +571,19 @@ export async function updateSpecialRequestStatus(id, status) {
     return updated.find((item) => item.id === id);
   }
 
-  const res = await request(`/special-requests/${id}`, {
-    method: 'PATCH',
-    body: { status },
-    auth: true,
-  });
-  return res?.request || res?.data || res;
+  try {
+    const db = getFirestoreDb();
+    const docRef = doc(db, REQUESTS_COLLECTION, String(id));
+    const existingSnap = await getDoc(docRef);
+    if (!existingSnap.exists()) {
+      throw new ApiError('طلب السيارة غير موجود.', { status: 404, code: 'NOT_FOUND' });
+    }
+    await updateDoc(docRef, {
+      status,
+      updatedAt: new Date().toISOString(),
+    });
+    return normalizeRequest({ id, ...existingSnap.data(), status });
+  } catch (err) {
+    throw parseFirebaseError(err, 'تعذر تحديث حالة الطلب.');
+  }
 }
